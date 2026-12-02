@@ -10,4 +10,6 @@ create table if not exists agentflow_secrets (
 );
 
 -- One row per key name: the backend updates the named row, or inserts it when absent.
+-- updated_at is an ISO timestamp written by the backend, and a write only lands on a
+-- row stamped before it, so the newest save always wins and a retry is safe.
 create unique index if not exists agentflow_secrets_name_key on agentflow_secrets (name);
