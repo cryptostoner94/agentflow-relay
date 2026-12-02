@@ -31,8 +31,20 @@
 - E-commerce product monitoring workflow
 - Research/report automation workflow
 
+## Make the key vault durable
+The Settings tab saves keys into the `agentflow_secrets` table of a Supabase project.
+Until you set that project, saved keys live on the instance disk only and a restart, redeploy or idle spin-down loses them.
+
+1. Create a Supabase project and run `docs/SUPABASE_SQL.sql` in its SQL editor.
+2. On the Render service, set `SUPABASE_URL` to the project URL and `SUPABASE_SERVICE_ROLE_KEY` to the service role key.
+3. Save a key in Settings and confirm the response says `"durable": true`.
+4. Check `GET /platform/secrets` reports `"durable_store": true`.
+
+If the durable store is not set, `POST /platform/secrets` still answers `ok` but returns `"durable": false` and a warning.
+If the store is set and the write fails, it answers `ok: false` with the reason.
+
 ## Important honesty
 The app contains production-style SaaS architecture in one deployable app.
 Real money collection requires Stripe credentials.
-Permanent database requires Supabase/Postgres credentials.
+Permanent database requires Supabase credentials, as described above.
 Real external task execution requires connected agent credentials.
