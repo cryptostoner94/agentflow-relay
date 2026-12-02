@@ -1,14 +1,27 @@
 
-import os, json, sqlite3, base64, hashlib, httpx
+import os, json, sqlite3, logging, threading, time, asyncio, httpx
+from contextlib import asynccontextmanager
 from uuid import uuid4
 from datetime import datetime
-from cryptography.fernet import Fernet
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
+from app.services.store import dec as vault_dec, enc as vault_enc, read_secret_rows, save_secret_row, supabase_config, usable
 
+logger = logging.getLogger("agentflow")
+
+# Local SQLite file. The Render service disk is ephemeral, so this file is only a
+# cache: it is rebuilt from the durable Supabase table on every boot.
 DB = "backend/app/data/agentflow.sqlite3"
 os.makedirs("backend/app/data", exist_ok=True)
+
+HYDRATE_TIMEOUT = 5
+# While the cache is empty, a failed load is retried at most once per interval,
+# so a store outage recovers without one request per call hitting the network.
+HYDRATE_RETRY_SECONDS = 30
+_hydrated = False
+_hydrate_last_attempt = 0.0
+_hydrate_lock = threading.Lock()
 
 VALID_KEYS = [
     "STRIPE_SECRET_KEY",
@@ -24,16 +37,11 @@ VALID_KEYS = [
 def now():
     return datetime.utcnow().isoformat()
 
-def fkey():
-    return base64.urlsafe_b64encode(hashlib.sha256(os.getenv("AGENTFLOW_MASTER_SECRET", "agentflow-stable-secret").encode()).digest())
-
-fernet = Fernet(fkey())
-
 def enc(v):
-    return fernet.encrypt(v.encode()).decode()
+    return vault_enc(v)
 
 def dec(v):
-    return fernet.decrypt(v.encode()).decode()
+    return vault_dec(v)
 
 def mask(v):
     if not v:
@@ -41,7 +49,7 @@ def mask(v):
     return v[:6] + "..." + v[-4:] if len(v) > 12 else "***"
 
 def good(v):
-    return bool(v and str(v).strip() and str(v).strip().lower() not in ["none", "null", "undefined", "change_this", "change-this-secret"])
+    return usable(v)
 
 def db():
     c = sqlite3.connect(DB)
@@ -62,22 +70,98 @@ def audit(event, data=None, level="info"):
     c.commit()
     c.close()
 
-def save_secret(name, value):
-    name = name.strip()
-    value = value.strip()
-    if name not in VALID_KEYS:
-        return False
+def remote_enabled():
+    return bool(supabase_config()[0])
+
+def cache_secret(name, ciphertext, masked, updated_at):
+    # A row loaded from the table can arrive after a newer save wrote the same name,
+    # so the cache keeps whichever row carries the later timestamp.
     c = db()
     c.execute(
-        "insert into secrets values(?,?,?,?) on conflict(name) do update set value=excluded.value,masked=excluded.masked,updated_at=excluded.updated_at",
-        (name, enc(value), mask(value), now()),
+        "insert into secrets values(?,?,?,?) on conflict(name) do update set value=excluded.value,masked=excluded.masked,updated_at=excluded.updated_at where coalesce(secrets.updated_at,'') <= excluded.updated_at",
+        (name, ciphertext, masked, updated_at),
     )
     c.commit()
     c.close()
-    audit("secret_saved", {"name": name, "masked": mask(value)})
+
+def hydrate_cache():
+    """Copy every row of the durable table into the local cache. Newest row per name wins."""
+    global _hydrated
+    if not remote_enabled():
+        return False
+    try:
+        rows = read_secret_rows(HYDRATE_TIMEOUT)
+    except Exception as exc:
+        logger.warning("vault hydration failed: %s", exc)
+        return False
+    for row in rows:
+        cache_secret(row["name"], row["value_encrypted"], row.get("masked_value") or "", row.get("updated_at") or "")
+    _hydrated = True
     return True
 
+def ensure_hydrated(refresh=False):
+    global _hydrate_last_attempt
+    if not remote_enabled() or (_hydrated and not refresh):
+        return
+    if not refresh and time.monotonic() - _hydrate_last_attempt < HYDRATE_RETRY_SECONDS:
+        return
+    with _hydrate_lock:
+        # Re-check under the lock so concurrent callers do not all fetch.
+        if _hydrated and not refresh:
+            return
+        if not refresh and time.monotonic() - _hydrate_last_attempt < HYDRATE_RETRY_SECONDS:
+            return
+        _hydrate_last_attempt = time.monotonic()
+        hydrate_cache()
+
+async def save_secret(name, value):
+    name = name.strip()
+    value = value.strip()
+    if name not in VALID_KEYS:
+        return {"ok": False, "durable": False, "error": "unsupported key for this project", "full_value_returned": False}
+    if not good(value):
+        return {"ok": False, "durable": False, "error": "empty or placeholder value rejected", "full_value_returned": False}
+    ciphertext = enc(value)
+    masked = mask(value)
+    stamp = now()
+    if not remote_enabled():
+        cache_secret(name, ciphertext, masked, stamp)
+        audit("secret_saved", {"name": name, "masked": masked})
+        return {
+            "ok": True,
+            "durable": False,
+            "name": name,
+            "masked": masked,
+            "full_value_returned": False,
+            "warning": "Durable store is not configured. This key is kept on the ephemeral instance disk only and is lost on the next restart or redeploy. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY to keep it.",
+        }
+    # Only a key the durable store accepted enters the cache: a rejected save must
+    # not leave a value that live calls would read and that the next boot drops.
+    status, err = await save_secret_row(name, ciphertext, masked, stamp)
+    if status != "committed":
+        if status == "superseded":
+            detail = "a newer value is already stored for this key; reload the page and save again"
+        elif status == "rate_limited":
+            detail = f"the store asked the save to wait and that wait did not fit this request: {err}"
+        elif status == "unknown":
+            detail = f"outcome unconfirmed, so the key may have been saved; reload to check: {err}"
+        else:
+            detail = str(err)
+        audit("secret_durable_write_failed", {"name": name, "error": detail}, "error")
+        return {
+            "ok": False,
+            "durable": False,
+            "name": name,
+            "masked": masked,
+            "full_value_returned": False,
+            "error": "durable store write failed: " + detail,
+        }
+    cache_secret(name, ciphertext, masked, stamp)
+    audit("secret_saved", {"name": name, "masked": masked})
+    return {"ok": True, "durable": True, "name": name, "masked": masked, "full_value_returned": False}
+
 def vault_secret(name):
+    ensure_hydrated()
     c = db()
     r = c.execute("select value from secrets where name=?", (name,)).fetchone()
     c.close()
@@ -98,7 +182,18 @@ def get_secret(name):
         return v
     return None
 
-app = FastAPI(title="AgentFlow Relay Platinum", version="14.0.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    if remote_enabled():
+        ensure_hydrated()
+    else:
+        logger.warning(
+            "Durable key vault is not configured. Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY so saved keys "
+            "survive a restart or redeploy; until then they live on the ephemeral instance disk only."
+        )
+    yield
+
+app = FastAPI(title="AgentFlow Relay Platinum", version="14.0.0", lifespan=lifespan)
 
 class SecretIn(BaseModel):
     name: str
@@ -237,16 +332,12 @@ def health():
     return {"ok": True, "service": "agentflow-relay", "version": "14.0.0"}
 
 @app.post("/platform/secrets")
-def post_secret(s: SecretIn):
-    if s.name not in VALID_KEYS:
-        return {"ok": False, "error": "unsupported key for this project"}
-    if not good(s.value):
-        return {"ok": False, "error": "empty or placeholder value rejected"}
-    save_secret(s.name, s.value)
-    return {"ok": True, "name": s.name, "masked": mask(s.value), "full_value_returned": False}
+async def post_secret(s: SecretIn):
+    return await save_secret(s.name, s.value)
 
 @app.get("/platform/secrets")
 def list_secrets():
+    ensure_hydrated(refresh=True)
     c = db()
     rows = [dict(x) for x in c.execute("select name,masked,updated_at from secrets order by name").fetchall()]
     c.close()
@@ -255,7 +346,7 @@ def list_secrets():
         v = os.getenv(n)
         if good(v) and n not in present:
             rows.append({"name": n, "masked": mask(v), "updated_at": "render_env_fallback"})
-    return {"secrets": rows, "full_values_returned": False}
+    return {"secrets": rows, "durable_store": remote_enabled(), "full_values_returned": False}
 
 @app.get("/platform/metrics")
 def metrics():
@@ -398,7 +489,7 @@ def logs(level: str = "info"):
 
 @app.get("/platform/diagnostics")
 def diagnostics():
-    d = {"stripe": bool(get_secret("STRIPE_SECRET_KEY")), "telegram": bool(get_secret("TELEGRAM_BOT_TOKEN")), "supabase_url": bool(get_secret("SUPABASE_URL")), "supabase_service_key": bool(get_secret("SUPABASE_SERVICE_ROLE_KEY")), "openai": bool(get_secret("OPENAI_API_KEY")), "openrouter": bool(get_secret("OPENROUTER_API_KEY")), "groq": bool(get_secret("GROQ_API_KEY")), "gemini": bool(get_secret("GEMINI_API_KEY")), "runtime": "healthy"}
+    d = {"stripe": bool(get_secret("STRIPE_SECRET_KEY")), "telegram": bool(get_secret("TELEGRAM_BOT_TOKEN")), "supabase_url": bool(get_secret("SUPABASE_URL")), "supabase_service_key": bool(get_secret("SUPABASE_SERVICE_ROLE_KEY")), "openai": bool(get_secret("OPENAI_API_KEY")), "openrouter": bool(get_secret("OPENROUTER_API_KEY")), "groq": bool(get_secret("GROQ_API_KEY")), "gemini": bool(get_secret("GEMINI_API_KEY")), "vault_durable": remote_enabled(), "runtime": "healthy"}
     audit("diagnostics_run", d)
     return d
 
